@@ -12,6 +12,11 @@ const D = 86_400_000;
 const inDO = <R>(fn: (inst: TrackerDO) => R | Promise<R>) =>
   runInDurableObject(trackerStub(), (inst: TrackerDO) => fn(inst));
 
+function keepStreamOpen(inst: TrackerDO): void {
+  // Maintenance tests exercise D1/storage behavior, not the external AISStream socket.
+  (inst as any).ws = { readyState: WebSocket.READY_STATE_OPEN };
+}
+
 async function insertOldPosition(ts: number): Promise<void> {
   await env.DB.prepare(`INSERT OR REPLACE INTO positions VALUES (1, ?1, 120, 22, 1, 90)`).bind(ts).run();
 }
@@ -62,6 +67,7 @@ describe("TrackerDO restart-safe runtime state", () => {
   it("does not thin again inside the persisted daily interval after restart", async () => {
     await insertOldPosition(T0 - 181 * D);
     await inDO(async (inst) => {
+      keepStreamOpen(inst);
       (inst as any).lastWsMessageAt = T0;
       await inst.alarmAtForTests(T0);
       await insertOldPosition(T0 - 181 * D + 1);
@@ -76,6 +82,7 @@ describe("TrackerDO restart-safe runtime state", () => {
 
   it("persists a successful zero-delete thinning run", async () => {
     await inDO(async (inst) => {
+      keepStreamOpen(inst);
       (inst as any).lastWsMessageAt = T0;
       await inst.alarmAtForTests(T0);
       await insertOldPosition(T0 - 181 * D);
