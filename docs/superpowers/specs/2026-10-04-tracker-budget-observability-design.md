@@ -1,7 +1,7 @@
 # Tracker Lifecycle, Thinning, and Observability — Design Spec
 
-**Date:** 2026-10-04  
-**Status:** Approved by user (implementation scope approved after issue inventory)  
+**Date:** 2026-10-04
+**Status:** Approved by user (implementation scope approved after issue inventory)
 **Builds on:** [D1 Free-Tier Write Budget](2026-09-05-d1-free-tier-write-budget-design.md)
 
 ## 1. Scope and issue disposition
