@@ -12,6 +12,27 @@ const insert = (mmsi: number, ts: number) =>
 const allTs = async () =>
   (await env.DB.prepare(`SELECT mmsi, ts FROM positions ORDER BY mmsi, ts`).all<any>()).results;
 
+async function thinWithReadCount(seed: Array<[number, number]>): Promise<{ rowsRead: number; rowCount: number }> {
+  await env.DB.batch(seed.map(([mmsi, ts]) =>
+    env.DB.prepare(`INSERT OR REPLACE INTO positions VALUES (?1, ?2, 120.5, 22.5, 1, 90)`).bind(mmsi, ts)));
+  const rowCount = seed.length;
+  let rowsRead = 0;
+  const db = new Proxy(env.DB, {
+    get(target, prop, receiver) {
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          const results = await target.batch(statements);
+          rowsRead += results.reduce((sum, result) => sum + (result.meta?.rows_read ?? 0), 0);
+          return results;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as unknown as D1Database;
+  await thinPositions(db, NOW, CONFIG.retentionTiers);
+  return { rowsRead, rowCount };
+}
+
 describe("thinPositions", () => {
   beforeEach(async () => { await env.DB.prepare("DELETE FROM positions").run(); });
 
@@ -65,5 +86,34 @@ describe("thinPositions", () => {
     const rows = await thinPositions(env.DB, NOW, CONFIG.retentionTiers);
     expect(rows).toBeGreaterThanOrEqual(3);
     expect(await thinPositions(env.DB, NOW, [])).toBe(0);
+  });
+
+  it("keeps the first point in a bucket that straddles a tier lower bound", async () => {
+    const lower = NOW - 30 * D;
+    const bucketStart = Math.floor((lower - 1) / H) * H;
+    await insert(1, bucketStart + H - 30_000); // before the hourly tier lower bound
+    await insert(1, lower + 10_000);            // first point inside the hourly tier
+    await insert(1, lower + 20_000);            // same bucket, should be dropped
+
+    await thinPositions(env.DB, NOW, CONFIG.retentionTiers);
+
+    expect((await allTs()).map((r: any) => r.ts)).toEqual([lower + 10_000, bucketStart + H - 30_000]);
+  });
+
+  it("keeps thinning reads within a small multiple of the table size", async () => {
+    const seed: Array<[number, number]> = [];
+    for (const mmsi of [1, 2, 3, 4]) {
+      const tenMinuteStart = Math.floor((NOW - 3 * D) / (10 * 60_000)) * (10 * 60_000);
+      const hourlyStart = Math.floor((NOW - 60 * D) / H) * H;
+      for (let i = 0; i < 20; i++) {
+        seed.push([mmsi, tenMinuteStart + i * 1_000]);
+        seed.push([mmsi, hourlyStart + i * 1_000]);
+      }
+    }
+
+    const { rowsRead, rowCount } = await thinWithReadCount(seed);
+
+    expect(rowsRead).toBeGreaterThan(0);
+    expect(rowsRead).toBeLessThanOrEqual(rowCount * 9);
   });
 });

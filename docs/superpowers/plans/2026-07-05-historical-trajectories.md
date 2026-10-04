@@ -166,30 +166,28 @@ export interface RetentionTier { minAgeMs: number; maxAgeMs: number; bucketMs: n
 
 // Tiered thinning (trajectories spec §1): within each age tier keep the earliest point per
 // (mmsi, time-bucket); everything older than the last tier is deleted outright.
-export async function thinPositions(db: D1Database, now: number, tiers: readonly RetentionTier[]): Promise<void> {
+export async function thinPositions(db: D1Database, now: number, tiers: readonly RetentionTier[]): Promise<number> {
   const stmts = tiers.map((t) => db.prepare(
-    `DELETE FROM positions
-     WHERE ts >= ?1 AND ts < ?2
-       AND (mmsi, ts) NOT IN (
-         SELECT mmsi, MIN(ts) FROM positions
-         WHERE ts >= ?1 AND ts < ?2
-         GROUP BY mmsi, ts / ?3
+    `DELETE FROM positions AS p
+     WHERE p.ts >= ?1 AND p.ts < ?2
+       AND EXISTS (
+         SELECT 1 FROM positions AS p2
+         WHERE p2.mmsi = p.mmsi
+           AND p2.ts >= ?1 AND p2.ts < p.ts
+           AND CAST(p2.ts / ?3 AS INTEGER) = CAST(p.ts / ?3 AS INTEGER)
        )`,
   ).bind(now - t.maxAgeMs, now - t.minAgeMs, t.bucketMs));
   const oldestMs = Math.max(...tiers.map((t) => t.maxAgeMs));
   stmts.push(db.prepare(`DELETE FROM positions WHERE ts < ?1`).bind(now - oldestMs));
-  await db.batch(stmts);
+  const results = await db.batch(stmts);
+  return results.reduce((sum, result) => sum + (result.meta?.rows_written ?? 0), 0);
 }
 ```
 
-Note: D1's SQLite (3.40+) supports row-value `(mmsi, ts) NOT IN (...)`. If it were ever rejected, the equivalent correlated form is:
-
-```sql
-DELETE FROM positions WHERE ts >= ?1 AND ts < ?2
-  AND ts != (SELECT MIN(p2.ts) FROM positions p2
-             WHERE p2.mmsi = positions.mmsi AND p2.ts >= ?1 AND p2.ts < ?2
-               AND p2.ts / ?3 = positions.ts / ?3)
-```
+The correlated `EXISTS` predicate is intentional: the inner lower bound prevents a point before a
+tier's boundary from suppressing the first point inside that tier, and the `(mmsi, ts)` primary key
+provides a per-vessel seek. Do not add a secondary index to `positions` without re-running the D1
+write/read budget.
 
 - [ ] **Step 4: Wire into the tracker DO**
 

@@ -17,7 +17,7 @@ Where the writes come from today (`src/do/tracker.ts`, `src/db.ts`):
 |---|---|---|
 | `vessels` upserts | Every AIS frame marks its vessel dirty; every 30 s alarm upserts every dirty vessel. `idx_vessels_last_ts` adds an index row on each upsert. | ~1,000 active vessels × 2,880 flushes/day ≈ millions/day |
 | `positions` inserts | Downsample gate is 5 min **or** 100 m. A ship at 10 kn covers 100 m in 20 s, so every moving vessel gets a row per flush. `INSERT OR REPLACE` is delete+insert on conflict; composite PK autoindex + `idx_positions_ts` triple the row count. | comparable to vessels |
-| `thinPositions` | Hourly `DELETE` — deletes count as rows_written, and the `NOT IN` subquery scans the whole tier. | thousands/day, unbounded on a large table |
+| `thinPositions` | Daily `DELETE` — deletes count as rows_written; correlated primary-key existence checks keep the read cost near-linear in the positions table. | thousands/day, bounded by table size |
 | GFW sync, labels | daily / manual | negligible |
 
 Two latent hazards the outage exposes:

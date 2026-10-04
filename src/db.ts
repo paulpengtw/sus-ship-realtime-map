@@ -96,12 +96,13 @@ export interface RetentionTier { minAgeMs: number; maxAgeMs: number; bucketMs: n
 export async function thinPositions(db: D1Database, now: number, tiers: readonly RetentionTier[]): Promise<number> {
   if (!tiers.length) return 0;
   const stmts = tiers.map((t) => db.prepare(
-    `DELETE FROM positions
-     WHERE ts >= ?1 AND ts < ?2
-       AND (mmsi, ts) NOT IN (
-         SELECT mmsi, MIN(ts) FROM positions
-         WHERE ts >= ?1 AND ts < ?2
-         GROUP BY mmsi, CAST(ts / ?3 AS INTEGER)
+    `DELETE FROM positions AS p
+     WHERE p.ts >= ?1 AND p.ts < ?2
+       AND EXISTS (
+         SELECT 1 FROM positions AS p2
+         WHERE p2.mmsi = p.mmsi
+           AND p2.ts >= ?1 AND p2.ts < p.ts
+           AND CAST(p2.ts / ?3 AS INTEGER) = CAST(p.ts / ?3 AS INTEGER)
        )`,
   ).bind(now - t.maxAgeMs, now - t.minAgeMs, t.bucketMs));
   const oldestMs = Math.max(...tiers.map((t) => t.maxAgeMs));
