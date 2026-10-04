@@ -54,6 +54,7 @@ export const CONFIG = {
   vesselRefreshMs: 6 * 3_600_000,         // max age of a vessels row before an optional refresh write; hydration window derives from it
   pruneIntervalMs: 86_400_000,            // thinPositions cadence (was hourly)
   d1DailyWriteBudget: 80_000,             // soft cap on rows_written per UTC day; optional writes pause above it
+  usageMetadataPersistIntervalMs: 5 * 60_000, // coarse DO-storage meter checkpoint; budget/day roll flushes immediately
   pendingPositionsCap: 2000,              // positions kept for retry after a failed flush
   // Tiered position retention (trajectories spec §1): ≤48 h raw, then 1 pt/10 min to 30 d, 1 pt/h to 180 d.
   retentionTiers: [

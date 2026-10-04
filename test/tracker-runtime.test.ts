@@ -1,0 +1,161 @@
+import { env, runInDurableObject } from "cloudflare:test";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CONFIG } from "../src/config";
+import { TrackerDO } from "../src/do/tracker";
+import type { Env } from "../src/worker";
+import { vesselAt, seedTracker, trackerStub } from "./helpers/tracker";
+
+const T0 = 1_800_000_000_000;
+const H = 3_600_000;
+const D = 86_400_000;
+
+const inDO = <R>(fn: (inst: TrackerDO) => R | Promise<R>) =>
+  runInDurableObject(trackerStub(), (inst: TrackerDO) => fn(inst));
+
+async function insertOldPosition(ts: number): Promise<void> {
+  await env.DB.prepare(`INSERT OR REPLACE INTO positions VALUES (1, ?1, 120, 22, 1, 90)`).bind(ts).run();
+}
+
+async function seedHydrationRows(now: number): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO vessels (mmsi, name, callsign, last_lon, last_lat, last_sog, last_cog, last_ts,
+                          score, score_ts, region, ship_type, destination, dim_bow, dim_stern, dim_port, dim_starboard)
+      VALUES (1, 'HYDRATED', 'CALL1', 120, 22, 5, 90, ?1, 0, ?1, 'tw', 70, NULL, NULL, NULL, NULL, NULL)
+    `).bind(now),
+    env.DB.prepare(`
+      INSERT INTO assessments (id, mmsi, category, status, confidence, opened_ts, updated_ts, closed_ts,
+                               region, narrative, evidence, last_lon, last_lat)
+      VALUES ('a-1', 1, 'dark_activity', 'open', 0.8, ?1, ?1, NULL, 'tw', 'test', '[]', 120, 22)
+    `).bind(now),
+  ]);
+}
+
+function failOnSecondPrepare(base: D1Database): { db: D1Database; calls: () => number } {
+  let calls = 0;
+  const db = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "prepare") {
+        return (...args: Parameters<D1Database["prepare"]>) => {
+          calls++;
+          if (calls === 2) throw new Error("hydration D1 failure");
+          return target.prepare(...args);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as unknown as D1Database;
+  return { db, calls: () => calls };
+}
+
+describe("TrackerDO restart-safe runtime state", () => {
+  beforeEach(async () => {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM vessels"),
+      env.DB.prepare("DELETE FROM positions"),
+      env.DB.prepare("DELETE FROM events"),
+      env.DB.prepare("DELETE FROM assessments"),
+    ]);
+    await seedTracker([]);
+  });
+
+  it("does not thin again inside the persisted daily interval after restart", async () => {
+    await insertOldPosition(T0 - 181 * D);
+    await inDO(async (inst) => {
+      (inst as any).lastWsMessageAt = T0;
+      await inst.alarmAtForTests(T0);
+      await insertOldPosition(T0 - 181 * D + 1);
+      inst.restartForTests();
+      (inst as any).lastWsMessageAt = T0 + H;
+      await inst.alarmAtForTests(T0 + H);
+    });
+
+    const rows = await env.DB.prepare("SELECT ts FROM positions ORDER BY ts").all<any>();
+    expect(rows.results.map((r) => r.ts)).toEqual([T0 - 181 * D + 1]);
+  });
+
+  it("persists a successful zero-delete thinning run", async () => {
+    await inDO(async (inst) => {
+      (inst as any).lastWsMessageAt = T0;
+      await inst.alarmAtForTests(T0);
+      await insertOldPosition(T0 - 181 * D);
+      inst.restartForTests();
+      (inst as any).lastWsMessageAt = T0 + H;
+      await inst.alarmAtForTests(T0 + H);
+    });
+
+    const rows = await env.DB.prepare("SELECT ts FROM positions").all<any>();
+    expect(rows.results.map((r) => r.ts)).toEqual([T0 - 181 * D]);
+  });
+
+  it("retries hydration after one D1 load fails without retaining partial state", async () => {
+    const now = Date.now();
+    await seedHydrationRows(now);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await inDO(async (inst) => {
+      const state = (inst as any).ctx;
+      const failing = failOnSecondPrepare(env.DB);
+      const fresh = new TrackerDO(state, { ...env, DB: failing.db } as Env);
+
+      await expect(fresh.fetch(new Request("https://do/snapshot"))).rejects.toThrow("hydration D1 failure");
+      expect(fresh.hydrated).toBe(false);
+      expect(fresh.tracker.states.size).toBe(0);
+
+      const second = await fresh.fetch(new Request("https://do/snapshot"));
+      expect(second.ok).toBe(true);
+      expect(fresh.hydrated).toBe(true);
+      expect(fresh.tracker.states.get(1)?.assessments.dark_activity?.confidence).toBe(0.8);
+      expect(failing.calls()).toBe(4);
+
+      await fresh.fetch(new Request("https://do/snapshot"));
+      expect(failing.calls()).toBe(4);
+    });
+
+    expect(errors.mock.calls.filter(([message]) => String(message).includes("hydration-failed"))).toHaveLength(1);
+    errors.mockRestore();
+  });
+
+  it("restores a spent write budget on a fresh instance and rolls it on a new day", async () => {
+    const now = Date.now();
+    await inDO(async (inst) => {
+      inst.meter.record(CONFIG.d1DailyWriteBudget, now);
+      const s = vesselAt(1, 120, 22, now);
+      s.categories.dark_activity.score = 1;
+      inst.tracker.states.set(1, s);
+      inst.ingest({ kind: "ok", pos: { mmsi: 1, lon: 120, lat: 22, sog: 1, cog: 90, heading: null, ts: now + 1000 } });
+      await inst.flushPending(now + 1000);
+      expect(inst.status(now + 1000).writes.rowsReadToday).toBeGreaterThan(0);
+
+      inst.restartForTests();
+      const status = await inst.fetch(new Request("https://do/status"));
+      const body = await status.json<any>();
+      expect(body.writes.optionalWritesPaused).toBe(true);
+      expect(body.writes.rowsReadToday).toBeGreaterThan(0);
+
+      const next = await inst.fetch(new Request("https://do/status"));
+      expect((await next.json<any>()).writes.usedToday).toBeGreaterThanOrEqual(0);
+      expect(inst.status(now + D).writes.usedToday).toBe(0);
+    });
+  });
+
+  it("status initializes metadata without hydrating D1", async () => {
+    await inDO(async (inst) => {
+      const state = (inst as any).ctx;
+      const failingDb = new Proxy(env.DB, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") return () => { throw new Error("D1 must not be queried by status"); };
+          return Reflect.get(target, prop, receiver);
+        },
+      }) as unknown as D1Database;
+      const fresh = new TrackerDO(state, { ...env, DB: failingDb } as Env);
+
+      const responses = await Promise.all([
+        fresh.fetch(new Request("https://do/status")),
+        fresh.fetch(new Request("https://do/status")),
+      ]);
+      expect(responses.every((response) => response.ok)).toBe(true);
+      expect(fresh.hydrated).toBe(false);
+    });
+  });
+});

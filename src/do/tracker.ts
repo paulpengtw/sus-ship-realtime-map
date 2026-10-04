@@ -1,6 +1,7 @@
 // src/do/tracker.ts — websocket lifecycle, alarms, batching under the D1 write budget. Logic lives in pipeline.ts.
 import { CONFIG } from "../config";
 import { flushWrites, loadOpenAssessments, loadRecentVesselStates, newPendingWrites, thinPositions } from "../db";
+import { addRowsRead, readRows, utcUsageDay, type D1MetaLike } from "../d1-usage";
 import { GeoContext } from "../geo/context";
 import { Tracker } from "../pipeline";
 import { parseFrame, type FrameResult } from "../aisstream";
@@ -12,6 +13,26 @@ import { buildSnapshot, liveVessel, vesselCounts } from "../snapshot";
 import { WriteMeter } from "../write-meter";
 import { newVesselState, type AisPosition } from "../types";
 import type { Env } from "../worker";
+
+const RUNTIME_METADATA_KEY = "tracker-runtime-v1";
+
+interface TrackerRuntimeMetadata {
+  lastThinnedAt: number | null;
+  lastStartedAt: number | null;
+  meterDay: string;
+  meterUsed: number;
+  rowsReadDay: string;
+  rowsRead: number;
+}
+
+const emptyRuntimeMetadata = (): TrackerRuntimeMetadata => ({
+  lastThinnedAt: null,
+  lastStartedAt: null,
+  meterDay: "",
+  meterUsed: 0,
+  rowsReadDay: "",
+  rowsRead: 0,
+});
 
 export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
   declare [Rpc.__DURABLE_OBJECT_BRAND]: never;
@@ -28,6 +49,15 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
   private trackedMmsi = new Set<number>();                  // intentionally never pruned so a vessel's ring is backfilled only once
   private lastPruneAt = 0;
   private parseFailures = 0; // logged as one summary line per alarm window
+  private runtimeMetadata = emptyRuntimeMetadata();
+  private runtimeInitialized = false;
+  private runtimeInitializationPromise: Promise<void> | null = null;
+  private runtimePersistPromise: Promise<void> | null = null;
+  private runtimeDirty = false;
+  private lastRuntimePersistAt = 0;
+  private rowsReadDay = "";
+  private rowsRead = 0;
+  private hydrationPromise: Promise<void> | null = null;
 
   constructor(private ctx: DurableObjectState, private env: Env) {}
 
@@ -38,7 +68,17 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
       await this.ensureRunning();
       return Response.json(this.status());
     }
-    if (url.pathname === "/status") return Response.json(this.status());
+    if (url.pathname === "/status") {
+      try {
+        await this.initializeRuntimeMetadata();
+      } catch {
+        return new Response("tracker metadata unavailable", { status: 503 });
+      }
+      const status = this.status(now);
+      try { await this.persistRuntimeMetadata(now); }
+      catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
+      return Response.json(status);
+    }
     if (url.pathname === "/snapshot") {
       await this.hydrate();
       return Response.json(buildSnapshot(this.tracker.states.values(), now, url.searchParams.get("region") ?? ""));
@@ -57,16 +97,30 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
   }
 
   status(now: number = Date.now()) {
+    const meterBefore = this.meter.snapshot();
+    const rowsReadDayBefore = this.rowsReadDay;
+    const day = utcUsageDay(now);
+    if (this.rowsReadDay !== day) {
+      this.rowsReadDay = day;
+      this.rowsRead = 0;
+    }
+    const meter = this.meter.status(now);
+    if (meterBefore.day !== meter.day || rowsReadDayBefore !== this.rowsReadDay) this.runtimeDirty = true;
     return {
       connected: this.ws !== null && this.ws.readyState === WebSocket.READY_STATE_OPEN,
       vessels: this.tracker.states.size,
       lastWsMessageAt: this.lastWsMessageAt,
-      writes: this.meter.status(now),
+      writes: {
+        ...meter,
+        rowsReadToday: this.rowsRead,
+        scope: "TrackerDO" as const,
+      },
     };
   }
 
   /** Test hook: forget all in-memory state and skip D1 hydration. */
-  resetForTests(): void {
+  async resetForTests(): Promise<void> {
+    await this.ctx.storage.delete(RUNTIME_METADATA_KEY);
     this.hydrated = true;
     this.tracker.states.clear();
     this.tracker.drainChangedAssessments();
@@ -76,42 +130,170 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.trackedMmsi.clear();
     this.lastPruneAt = 0;
     this.meter.reset();
+    this.runtimeMetadata = emptyRuntimeMetadata();
+    this.runtimeInitialized = true;
+    this.runtimeInitializationPromise = null;
+    this.runtimePersistPromise = null;
+    this.runtimeDirty = false;
+    this.lastRuntimePersistAt = 0;
+    this.rowsReadDay = "";
+    this.rowsRead = 0;
+    this.hydrationPromise = null;
+  }
+
+  /** Test hook: clear in-memory state while retaining Durable Object storage. */
+  restartForTests(): void {
+    this.hydrated = true;
+    this.tracker.states.clear();
+    this.tracker.drainChangedAssessments();
+    this.pending = newPendingQueue();
+    this.lastPersisted.clear();
+    this.lastVesselWrite.clear();
+    this.trackedMmsi.clear();
+    this.lastPruneAt = 0;
+    this.meter.reset();
+    this.runtimeMetadata = emptyRuntimeMetadata();
+    this.runtimeInitialized = false;
+    this.runtimeInitializationPromise = null;
+    this.runtimePersistPromise = null;
+    this.runtimeDirty = false;
+    this.lastRuntimePersistAt = 0;
+    this.rowsReadDay = "";
+    this.rowsRead = 0;
+    this.hydrationPromise = null;
+  }
+
+  private observeD1(meta: D1MetaLike | undefined, now: number): void {
+    const next = addRowsRead({ day: this.rowsReadDay, rowsRead: this.rowsRead }, readRows(meta), now);
+    this.rowsReadDay = next.day;
+    this.rowsRead = next.rowsRead;
+    this.runtimeDirty = true;
+  }
+
+  private runtimeSnapshot(): TrackerRuntimeMetadata {
+    const meter = this.meter.snapshot();
+    return {
+      lastThinnedAt: this.lastPruneAt || null,
+      lastStartedAt: this.runtimeMetadata.lastStartedAt,
+      meterDay: meter.day,
+      meterUsed: meter.used,
+      rowsReadDay: this.rowsReadDay,
+      rowsRead: this.rowsRead,
+    };
+  }
+
+  private async persistRuntimeMetadata(now: number, force = false): Promise<void> {
+    if (force) this.runtimeDirty = true;
+    if (!this.runtimeDirty) return;
+    if (!force && now - this.lastRuntimePersistAt < CONFIG.usageMetadataPersistIntervalMs) return;
+    if (this.runtimePersistPromise) return this.runtimePersistPromise;
+
+    this.runtimePersistPromise = (async () => {
+      while (this.runtimeDirty) {
+        const snapshot = this.runtimeSnapshot();
+        this.runtimeDirty = false;
+        try {
+          await this.ctx.storage.put(RUNTIME_METADATA_KEY, snapshot);
+          this.lastRuntimePersistAt = now;
+        } catch (err) {
+          this.runtimeDirty = true;
+          throw err;
+        }
+      }
+    })();
+    try {
+      await this.runtimePersistPromise;
+    } finally {
+      this.runtimePersistPromise = null;
+    }
+  }
+
+  private async initializeRuntimeMetadata(): Promise<void> {
+    if (this.runtimeInitialized) return;
+    if (this.runtimeInitializationPromise) return this.runtimeInitializationPromise;
+
+    const attempt = (async () => {
+      const stored = await this.ctx.storage.get<TrackerRuntimeMetadata>(RUNTIME_METADATA_KEY);
+      const now = Date.now();
+      const raw = stored && typeof stored === "object" ? stored : emptyRuntimeMetadata();
+      const loaded: TrackerRuntimeMetadata = {
+        lastThinnedAt: Number.isFinite(raw.lastThinnedAt) && raw.lastThinnedAt! >= 0 ? raw.lastThinnedAt! : null,
+        lastStartedAt: Number.isFinite(raw.lastStartedAt) && raw.lastStartedAt! >= 0 ? raw.lastStartedAt! : null,
+        meterDay: typeof raw.meterDay === "string" ? raw.meterDay : "",
+        meterUsed: Number.isFinite(raw.meterUsed) && raw.meterUsed! >= 0 ? Math.trunc(raw.meterUsed!) : 0,
+        rowsReadDay: typeof raw.rowsReadDay === "string" ? raw.rowsReadDay : "",
+        rowsRead: Number.isFinite(raw.rowsRead) && raw.rowsRead! >= 0 ? Math.trunc(raw.rowsRead!) : 0,
+      };
+      this.runtimeMetadata = loaded;
+      this.lastPruneAt = loaded.lastThinnedAt ?? 0;
+      this.meter.restore({ day: loaded.meterDay, used: loaded.meterUsed }, now);
+      const currentDay = utcUsageDay(now);
+      this.rowsReadDay = loaded.rowsReadDay === currentDay ? loaded.rowsReadDay : currentDay;
+      this.rowsRead = loaded.rowsReadDay === currentDay && Number.isFinite(loaded.rowsRead) ? Math.max(0, Math.trunc(loaded.rowsRead)) : 0;
+      this.runtimeMetadata.lastStartedAt = now;
+      console.log(`tracker: instance-start ${JSON.stringify({
+        sincePreviousStartMs: loaded.lastStartedAt === null ? null : Math.max(0, now - loaded.lastStartedAt),
+        vessels: this.tracker.states.size,
+        trackedVessels: this.trackedMmsi.size,
+        lastPersisted: this.lastPersisted.size,
+        lastVesselWrite: this.lastVesselWrite.size,
+      })}`);
+      this.runtimeInitialized = true;
+      this.runtimeDirty = true;
+      await this.persistRuntimeMetadata(now, true);
+    })();
+    this.runtimeInitializationPromise = attempt.catch((err) => {
+      this.runtimeInitialized = false;
+      console.error("tracker: runtime-metadata-failed", err);
+      throw err;
+    }).finally(() => {
+      this.runtimeInitializationPromise = null;
+    });
+    return this.runtimeInitializationPromise;
   }
 
   /** Load recent vessels + open assessments from D1 once per instance lifetime. */
   private async hydrate(): Promise<void> {
+    await this.initializeRuntimeMetadata();
     if (this.hydrated) return;
-    this.hydrated = true;
-    const now = Date.now();
-    // Window must exceed vesselRefreshMs: every active vessel's row is at most that old (spec §3).
-    const states = await loadRecentVesselStates(this.env.DB, now - (CONFIG.vesselRefreshMs + CONFIG.snapshotWindowMs));
-    for (const s of states) {
-      this.tracker.states.set(s.mmsi, s);
-      this.lastVesselWrite.set(s.mmsi, { ts: now, fp: vesselFingerprint(s) }); // row is current; next refresh in vesselRefreshMs
-    }
+    if (this.hydrationPromise) return this.hydrationPromise;
 
-    const open = await loadOpenAssessments(this.env.DB);
-    for (const a of open) {
-      let s = this.tracker.states.get(a.mmsi);
-      if (!s) {
-        s = newVesselState(a.mmsi, a.updatedTs);
-        this.tracker.states.set(a.mmsi, s);
+    const now = Date.now();
+    const attempt = (async () => {
+      // Window must exceed vesselRefreshMs: every active vessel's row is at most that old (spec §3).
+      const [states, open] = await Promise.all([
+        loadRecentVesselStates(this.env.DB, now - (CONFIG.vesselRefreshMs + CONFIG.snapshotWindowMs), (meta) => this.observeD1(meta, now)),
+        loadOpenAssessments(this.env.DB, (meta) => this.observeD1(meta, now)),
+      ]);
+
+      for (const s of states) {
+        this.tracker.states.set(s.mmsi, s);
+        this.lastVesselWrite.set(s.mmsi, { ts: now, fp: vesselFingerprint(s) }); // row is current; next refresh in vesselRefreshMs
       }
-      s.assessments[a.category] = a;
-      const cs = s.categories[a.category];
-      cs.score = a.confidence * 2; // inverse of confidenceFor; damping state resets on restart (accepted)
-      cs.ts = a.updatedTs;
-    }
-    // Accepted fail-conservative losses on DO restart (only open assessments and
-    // recent positions are rehydrated above):
-    //  (a) pre-open category scores — those below assessmentOpenScore, with no
-    //      assessments row to persist them — are not recoverable and reset to 0.
-    //      A vessel that was quietly accumulating evidence toward opening an
-    //      assessment loses that progress and starts over.
-    //  (b) hydrated vessels restart with an empty or 1-fix position ring (only
-    //      loadRecentVesselStates' latest fixes are restored, not the full ring),
-    //      so the gap-detector cadence gate suppresses ais_gap detection until
-    //      enough fresh fixes accumulate post-restart to re-establish cadence.
+
+      for (const a of open) {
+        let s = this.tracker.states.get(a.mmsi);
+        if (!s) {
+          s = newVesselState(a.mmsi, a.updatedTs);
+          this.tracker.states.set(a.mmsi, s);
+        }
+        s.assessments[a.category] = a;
+        const cs = s.categories[a.category];
+        cs.score = a.confidence * 2; // inverse of confidenceFor; damping state resets on restart (accepted)
+        cs.ts = a.updatedTs;
+      }
+      this.hydrated = true;
+      try { await this.persistRuntimeMetadata(now); }
+      catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
+    })();
+    this.hydrationPromise = attempt.catch((err) => {
+      this.hydrated = false;
+      console.error("tracker: hydration-failed", err);
+      throw err;
+    }).finally(() => {
+      this.hydrationPromise = null;
+    });
+    return this.hydrationPromise;
   }
 
   private async ensureRunning(): Promise<void> {
@@ -184,8 +366,22 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.pending.positions.push(pos);
   }
 
-  async alarm(): Promise<void> {
-    const now = Date.now();
+  async alarm(_alarmInfo?: AlarmInvocationInfo): Promise<void> {
+    await this.runAlarm(Date.now());
+  }
+
+  /** Test seam for the alarm path; production alarms use the runtime timestamp above. */
+  async alarmAtForTests(now: number): Promise<void> {
+    await this.runAlarm(now);
+  }
+
+  private async runAlarm(now: number): Promise<void> {
+    try {
+      await this.hydrate();
+    } catch {
+      try { await this.ctx.storage.setAlarm(now + CONFIG.alarmIntervalMs); } catch (err) { console.error("tracker: alarm-reschedule-failed", err); }
+      return;
+    }
 
     // 0. Aggregated parse-failure log: one line per window keeps `wrangler tail` readable.
     if (this.parseFailures > 0) {
@@ -216,15 +412,19 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     await this.flushPending(now);
 
     // 4. Daily tiered thinning (spec §3: was hourly; deletes count as rows_written).
-    if (now - this.lastPruneAt > CONFIG.pruneIntervalMs) {
-      this.lastPruneAt = now;
+    if (now - this.lastPruneAt >= CONFIG.pruneIntervalMs) {
       try {
-        const thinRows = await thinPositions(this.env.DB, now, CONFIG.retentionTiers);
+        const thinRows = await thinPositions(this.env.DB, now, CONFIG.retentionTiers, (meta) => this.observeD1(meta, now));
         this.meter.record(thinRows, now);
-      } catch (err) { console.error(err); }
+        this.lastPruneAt = now;
+        try { await this.persistRuntimeMetadata(now, true); }
+        catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
+      } catch (err) { console.error("tracker: thinning-failed", err); }
     }
 
     await this.ctx.storage.setAlarm(now + CONFIG.alarmIntervalMs);
+    try { await this.persistRuntimeMetadata(now); }
+    catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
   }
 
   /**
@@ -237,7 +437,10 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     const q = this.pending;
     if (!q.events.size && !q.positions.length && !q.dirtyVessels.size && !q.assessments.size) return;
 
+    const meterBefore = this.meter.snapshot();
+    const rowsReadDayBefore = this.rowsReadDay;
     const optional = this.meter.optionalAllowed(now);
+    const pausedBefore = !optional;
     const touched = new Set<number>();
     for (const ev of q.events.values()) touched.add(ev.mmsi);
     for (const a of q.assessments.values()) touched.add(a.mmsi);
@@ -254,14 +457,21 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     if (optional) batch.positions = q.positions;
     else if (q.positions.length) console.warn(`write budget spent (${this.meter.usedToday(now)} rows today); dropping ${q.positions.length} breadcrumbs`);
 
+    let rows: number;
     try {
-      const rows = await flushWrites(db, batch);
-      this.meter.record(rows, now);
-      for (const s of batch.vessels.values()) this.lastVesselWrite.set(s.mmsi, { ts: now, fp: vesselFingerprint(s) });
-      this.pending = newPendingQueue();
+      rows = await flushWrites(db, batch, (meta) => this.observeD1(meta, now));
     } catch (err) {
       console.error("flush failed; retrying next tick:", err);
       q.positions = truncatePositions(q.positions, CONFIG.pendingPositionsCap);
+      return;
     }
+
+    this.meter.record(rows, now);
+    for (const s of batch.vessels.values()) this.lastVesselWrite.set(s.mmsi, { ts: now, fp: vesselFingerprint(s) });
+    this.pending = newPendingQueue();
+    const pausedAfter = !this.meter.optionalAllowed(now);
+    const dayRolled = meterBefore.day !== this.meter.snapshot().day || rowsReadDayBefore !== this.rowsReadDay;
+    try { await this.persistRuntimeMetadata(now, dayRolled || (pausedAfter && !pausedBefore)); }
+    catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
   }
 }

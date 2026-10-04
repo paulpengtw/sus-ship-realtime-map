@@ -11,8 +11,9 @@ export function trackerStub(): DurableObjectStub<TrackerDO> {
 
 export async function seedTracker(states: VesselState[]): Promise<void> {
   await runInDurableObject(trackerStub(), (inst: TrackerDO) => {
-    inst.resetForTests();
-    for (const s of states) inst.tracker.states.set(s.mmsi, s);
+    return inst.resetForTests().then(() => {
+      for (const s of states) inst.tracker.states.set(s.mmsi, s);
+    });
   });
 }
 
