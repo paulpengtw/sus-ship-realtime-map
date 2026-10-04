@@ -38,9 +38,9 @@ This file holds durable facts for future sessions.
 - Post-deploy verification: `GET /api/health` returns the `writes` block (`day`, `usedToday`,
   `budget` 80000, `optionalWritesPaused`). Worker Version ID
   `e3952f86-c517-4be7-890e-d25544cb4e2d`.
-- Watch item: `usedToday` should read roughly 20k-40k near 23:59 UTC. The meter is in-memory, so a
-  Durable Object restart resets it to 0 mid-day—a low reading is not by itself proof of low write
-  volume.
+- Watch item from the 2026-09-08 deployment: `usedToday` should read roughly 20k-40k near 23:59
+  UTC. The original deployment meter was in-memory, so a low reading was not by itself proof of low
+  write volume; the restart-safe checkpoint landed on 2026-10-04 below.
 
 ## 2026-10-04 — restart-safe thinning and usage observability
 
