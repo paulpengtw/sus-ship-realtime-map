@@ -61,8 +61,9 @@ The exact key is private to `src/do/tracker.ts`; no D1 migration is required.
 
 Initialization is a single storage read per in-memory instance. The previous start timestamp is
 captured before it is replaced, so the instance-start log can report the gap. The current start
-timestamp is then written with the next metadata flush. A storage failure must be logged and must
-not make D1 hydration appear successful.
+timestamp is persisted once during initialization (coalesced with any pending metadata write), so
+the next instance always has a prior-start value. A storage failure must be logged and must not make
+D1 hydration appear successful.
 
 ### 3.1 Thinning marker (#20)
 
