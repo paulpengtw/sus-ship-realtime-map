@@ -59,6 +59,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
   private rowsRead = 0;
   private hydrationPromise: Promise<void> | null = null;
   private pendingInstanceStart: { sincePreviousStartMs: number | null } | null = null;
+  private instanceStartFallbackLogged = false;
 
   constructor(private ctx: DurableObjectState, private env: Env) {}
 
@@ -127,7 +128,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     const meterDayBefore = this.meter.snapshot().day;
     const rowsReadDayBefore = this.rowsReadDay;
     const status = this.status(now);
-    if (this.hydrated || this.pendingInstanceStart) this.logInstanceStart();
+    this.logInstanceStart(this.hydrated);
     const dayRolled = meterDayBefore !== status.writes.day || rowsReadDayBefore !== this.rowsReadDay;
     try { await this.persistRuntimeMetadata(now, dayRolled); }
     catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
@@ -156,6 +157,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.rowsRead = 0;
     this.hydrationPromise = null;
     this.pendingInstanceStart = null;
+    this.instanceStartFallbackLogged = false;
   }
 
   /** Test hook: clear in-memory state while retaining Durable Object storage. */
@@ -179,6 +181,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.rowsRead = 0;
     this.hydrationPromise = null;
     this.pendingInstanceStart = null;
+    this.instanceStartFallbackLogged = false;
   }
 
   private observeD1(meta: D1MetaLike | undefined, now: number): void {
@@ -200,17 +203,24 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     };
   }
 
-  private logInstanceStart(): void {
+  private logInstanceStart(hydrationComplete: boolean): void {
     if (!this.pendingInstanceStart) return;
+    if (!hydrationComplete && this.instanceStartFallbackLogged) return;
     const { sincePreviousStartMs } = this.pendingInstanceStart;
     console.log(`tracker: instance-start ${JSON.stringify({
       sincePreviousStartMs,
+      hydrationComplete,
       vessels: this.tracker.states.size,
       trackedVessels: this.trackedMmsi.size,
       lastPersisted: this.lastPersisted.size,
       lastVesselWrite: this.lastVesselWrite.size,
     })}`);
-    this.pendingInstanceStart = null;
+    if (hydrationComplete) {
+      this.pendingInstanceStart = null;
+      this.instanceStartFallbackLogged = false;
+    } else {
+      this.instanceStartFallbackLogged = true;
+    }
   }
 
   private async persistRuntimeMetadata(now: number, force = false): Promise<void> {
@@ -310,13 +320,13 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
         cs.ts = a.updatedTs;
       }
       this.hydrated = true;
-      this.logInstanceStart();
+      this.logInstanceStart(true);
       try { await this.persistRuntimeMetadata(now); }
       catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
     })();
     this.hydrationPromise = attempt.catch((err) => {
       this.hydrated = false;
-      this.logInstanceStart();
+      this.logInstanceStart(false);
       console.error("tracker: hydration-failed", err);
       throw err;
     }).finally(() => {

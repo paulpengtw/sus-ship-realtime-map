@@ -145,7 +145,11 @@ describe("TrackerDO restart-safe runtime state", () => {
     });
 
     expect(errors.mock.calls.filter(([message]) => String(message).includes("hydration-failed"))).toHaveLength(1);
-    expect(logs.mock.calls.filter(([message]) => String(message).startsWith("tracker: instance-start"))).toHaveLength(1);
+    const starts = logs.mock.calls
+      .filter(([message]) => String(message).startsWith("tracker: instance-start"))
+      .map(([message]) => JSON.parse(String(message).slice("tracker: instance-start ".length)));
+    expect(starts).toHaveLength(2);
+    expect(starts.find((payload) => payload.hydrationComplete === true)?.vessels).toBe(1);
     errors.mockRestore();
     logs.mockRestore();
   });
@@ -172,6 +176,7 @@ describe("TrackerDO restart-safe runtime state", () => {
   });
 
   it("logs a startup breadcrumb for a health-only instance", async () => {
+    await seedHydrationRows(Date.now());
     const logs = vi.spyOn(console, "log").mockImplementation(() => {});
 
     await inDO(async (inst) => {
@@ -180,10 +185,14 @@ describe("TrackerDO restart-safe runtime state", () => {
       const response = await fresh.fetch(new Request("https://do/status"));
       expect(response.ok).toBe(true);
       expect(fresh.hydrated).toBe(false);
+      await fresh.fetch(new Request("https://do/snapshot"));
     });
 
-    const starts = logs.mock.calls.filter(([message]) => String(message).startsWith("tracker: instance-start"));
-    expect(starts).toHaveLength(1);
+    const starts = logs.mock.calls
+      .filter(([message]) => String(message).startsWith("tracker: instance-start"))
+      .map(([message]) => JSON.parse(String(message).slice("tracker: instance-start ".length)));
+    expect(starts).toHaveLength(2);
+    expect(starts.find((payload) => payload.hydrationComplete === true)?.vessels).toBe(1);
     logs.mockRestore();
   });
 
