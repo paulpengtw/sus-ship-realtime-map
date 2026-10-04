@@ -127,7 +127,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     const meterDayBefore = this.meter.snapshot().day;
     const rowsReadDayBefore = this.rowsReadDay;
     const status = this.status(now);
-    if (this.hydrated) this.logInstanceStart();
+    if (this.hydrated || this.pendingInstanceStart) this.logInstanceStart();
     const dayRolled = meterDayBefore !== status.writes.day || rowsReadDayBefore !== this.rowsReadDay;
     try { await this.persistRuntimeMetadata(now, dayRolled); }
     catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
@@ -316,6 +316,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     })();
     this.hydrationPromise = attempt.catch((err) => {
       this.hydrated = false;
+      this.logInstanceStart();
       console.error("tracker: hydration-failed", err);
       throw err;
     }).finally(() => {
@@ -494,6 +495,13 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     } catch (err) {
       console.error("flush failed; retrying next tick:", err);
       q.positions = truncatePositions(q.positions, CONFIG.pendingPositionsCap);
+      const pausedAfterFailure = !this.meter.optionalAllowed(now);
+      const dayRolledAfterFailure = meterBefore.day !== this.meter.snapshot().day || rowsReadDayBefore !== this.rowsReadDay;
+      try {
+        await this.persistRuntimeMetadata(now, dayRolledAfterFailure || (pausedAfterFailure && !pausedBefore));
+      } catch (metadataErr) {
+        console.error("tracker: runtime-metadata-persist-failed", metadataErr);
+      }
       return;
     }
 

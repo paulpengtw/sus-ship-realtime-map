@@ -123,6 +123,7 @@ describe("TrackerDO restart-safe runtime state", () => {
     const now = Date.now();
     await seedHydrationRows(now);
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
 
     await inDO(async (inst) => {
       const state = (inst as any).ctx;
@@ -144,7 +145,9 @@ describe("TrackerDO restart-safe runtime state", () => {
     });
 
     expect(errors.mock.calls.filter(([message]) => String(message).includes("hydration-failed"))).toHaveLength(1);
+    expect(logs.mock.calls.filter(([message]) => String(message).startsWith("tracker: instance-start"))).toHaveLength(1);
     errors.mockRestore();
+    logs.mockRestore();
   });
 
   it("logs collection sizes after startup hydration", async () => {
@@ -165,6 +168,22 @@ describe("TrackerDO restart-safe runtime state", () => {
     expect(payload.trackedVessels).toBe(0);
     expect(payload.lastPersisted).toBe(0);
     expect(payload.lastVesselWrite).toBe(1);
+    logs.mockRestore();
+  });
+
+  it("logs a startup breadcrumb for a health-only instance", async () => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await inDO(async (inst) => {
+      const state = (inst as any).ctx;
+      const fresh = new TrackerDO(state, env as Env);
+      const response = await fresh.fetch(new Request("https://do/status"));
+      expect(response.ok).toBe(true);
+      expect(fresh.hydrated).toBe(false);
+    });
+
+    const starts = logs.mock.calls.filter(([message]) => String(message).startsWith("tracker: instance-start"));
+    expect(starts).toHaveLength(1);
     logs.mockRestore();
   });
 
@@ -189,6 +208,30 @@ describe("TrackerDO restart-safe runtime state", () => {
       expect(inst.status(T0).writes.usedToday).toBe(100);
       expect(inst.status(T0).writes.rowsReadToday).toBe(200);
       expect(inst.pending.positions).toHaveLength(101);
+    });
+  });
+
+  it("checkpoints a budget pause after a partial flush failure", async () => {
+    await inDO(async (inst) => {
+      inst.meter.record(CONFIG.d1DailyWriteBudget - 50, T0);
+      inst.pending.positions = Array.from({ length: 101 }, (_, i) => ({
+        mmsi: 1, lon: 120, lat: 22, sog: 1, cog: 90, heading: null, ts: T0 + i,
+      }));
+      let batches = 0;
+      const partial = {
+        prepare: () => ({ bind: () => ({}) }),
+        batch: async (statements: unknown[]) => {
+          batches++;
+          if (batches > 1) throw new Error("second D1 chunk failed");
+          return statements.map(() => ({ meta: { rows_read: 2, rows_written: 1 } }));
+        },
+      } as unknown as D1Database;
+
+      await inst.flushPending(T0, partial);
+
+      const stored = await (inst as any).ctx.storage.get("tracker-runtime-v1") as any;
+      expect(stored.meterUsed).toBe(CONFIG.d1DailyWriteBudget + 50);
+      expect(inst.status(T0).writes.optionalWritesPaused).toBe(true);
     });
   });
 
