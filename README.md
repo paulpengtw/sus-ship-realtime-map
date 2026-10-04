@@ -23,9 +23,17 @@ and numbers: `docs/superpowers/specs/2026-09-05-d1-free-tier-write-budget-design
 - `vessels` rows are written on change (first sight, identity change, event/assessment touch) or at
   most every `vesselRefreshMs` (6 h). `positions` rows are written only for tracked vessels (open
   assessment or category score ≥ `trackPersistMinScore`), gated at 10 min / 2 km.
-- `GET /api/health` shows `writes: { day, usedToday, budget, optionalWritesPaused }`. Above
-  `d1DailyWriteBudget` (80k) breadcrumbs and refreshes are dropped for the rest of the UTC day;
-  assessments and events keep flowing.
+- `GET /api/health` shows `writes: { day, usedToday, budget, optionalWritesPaused,
+  rowsReadToday, scope }`. `scope` is explicitly `TrackerDO`: these counters are the D1 metadata
+  observed by this singleton, not account-wide Cloudflare analytics. Above `d1DailyWriteBudget`
+  (80k) breadcrumbs and refreshes are dropped for the rest of the UTC day; assessments and events
+  keep flowing.
+- The thinning marker and write/read meter are checkpointed in Durable Object storage. Usage writes
+  are coalesced on a five-minute cadence, with immediate checkpoints at a UTC-day roll, budget pause,
+  successful thinning run, and instance start. A D1 batch and its metadata checkpoint are not atomic,
+  so a crash can lose only the uncheckpointed measurement window.
+- `wrangler.jsonc` enables persisted Workers Logs. Search for `tracker: instance-start` to correlate
+  Durable Object recreation with the collection sizes and the gap since the prior instance.
 
 ### Deploying migration 0007
 
@@ -35,5 +43,7 @@ quota is available, i.e. shortly after 00:00 UTC:
     npx wrangler d1 migrations apply cable-guard --remote
     npm run deploy
     curl -s https://<worker>/api/health | jq .writes
+
+    npx wrangler d1 insights cable-guard --time-period 1d --sort-by reads --sort-type sum --sort-direction DESC --json
 
 Watch `usedToday` for a day; expected 20k–40k at 23:59 UTC.

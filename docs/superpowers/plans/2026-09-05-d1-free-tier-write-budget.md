@@ -388,7 +388,7 @@ git commit -m "feat(snapshot): pure read models (snapshot, vessel counts, live v
 
 **Interfaces:**
 - Consumes: `buildSnapshot`, `vesselCounts`, `liveVessel`, `LiveVessel` from Task 2.
-- Produces (DO, all `GET`, all side-effect-free except `/ensure`):
+- Produces (DO, all `GET`, all no-D1-query except `/ensure`):
   - `GET https://do/ensure` — unchanged behavior (hydrate + alarm + connect), returns `status()`.
   - `GET https://do/status` — returns `{ connected: boolean; vessels: number; lastWsMessageAt: number }` without connecting. Task 6 adds `writes`.
   - `GET https://do/snapshot?region=<""|kr|tw|jp>` — `SnapshotResponse` JSON.
@@ -477,7 +477,7 @@ import { seedTracker, vesselAt } from "./helpers/tracker";
 Create `test/api-health.test.ts`:
 
 ```ts
-// test/api-health.test.ts — /api/health proxies the DO's side-effect-free status.
+// test/api-health.test.ts — /api/health proxies the DO's no-D1-query status.
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { seedTracker, vesselAt } from "./helpers/tracker";
@@ -983,7 +983,7 @@ Expected: FAIL — `Cannot find module '../src/write-meter'`.
 
 ```ts
 // src/write-meter.ts — per-UTC-day rows_written accounting for the D1 free tier (spec 2026-09-05 §3).
-// In-memory only: a DO restart resets the counter to 0 (accepted — see spec §3 "Write meter").
+// TrackerDO persists snapshots in DO storage; orchestration owns checkpoint cadence (see spec §3).
 export interface WriteMeterStatus { day: string; usedToday: number; budget: number; optionalWritesPaused: boolean }
 
 export function utcDay(now: number): string {
@@ -1411,9 +1411,13 @@ and numbers: `docs/superpowers/specs/2026-09-05-d1-free-tier-write-budget-design
 - `vessels` rows are written on change (first sight, identity change, event/assessment touch) or at
   most every `vesselRefreshMs` (6 h). `positions` rows are written only for tracked vessels (open
   assessment or category score ≥ `trackPersistMinScore`), gated at 10 min / 2 km.
-- `GET /api/health` shows `writes: { day, usedToday, budget, optionalWritesPaused }`. Above
-  `d1DailyWriteBudget` (80k) breadcrumbs and refreshes are dropped for the rest of the UTC day;
-  assessments and events keep flowing.
+- `GET /api/health` shows `writes: { day, usedToday, budget, optionalWritesPaused, rowsReadToday,
+  scope }`. The explicit `scope: "TrackerDO"` label means these are local D1 metadata totals, not
+  account-wide analytics. Above `d1DailyWriteBudget` (80k) breadcrumbs and refreshes are dropped
+  for the rest of the UTC day; assessments and events keep flowing.
+- The thinning marker and meter snapshot survive DO recreation in the versioned DO-storage record.
+  Usage checkpoints are coalesced on a five-minute cadence and forced at day roll, budget pause,
+  successful thinning, and instance start; the D1 batch and checkpoint are intentionally not atomic.
 
 ### Deploying migration 0007
 

@@ -1,5 +1,6 @@
 // src/db.ts
 import { maxCategoryScore } from "./fusion";
+import type { D1MetaObserver } from "./d1-usage";
 import { newVesselState, type AisPosition, type AnomalyEvent, type ThreatAssessment, type VesselState } from "./types";
 
 export interface PendingWrites {
@@ -15,7 +16,7 @@ export function newPendingWrites(): PendingWrites {
 
 const D1_BATCH_CHUNK = 100; // statements per db.batch(); keeps each request well under D1's size limits
 
-export async function flushWrites(db: D1Database, p: PendingWrites): Promise<number> {
+export async function flushWrites(db: D1Database, p: PendingWrites, observeMeta?: D1MetaObserver): Promise<number> {
   const stmts: D1PreparedStatement[] = [];
 
   for (const s of p.vessels.values()) {
@@ -58,13 +59,18 @@ export async function flushWrites(db: D1Database, p: PendingWrites): Promise<num
   let rowsWritten = 0;
   for (let i = 0; i < stmts.length; i += D1_BATCH_CHUNK) {
     const results = await db.batch(stmts.slice(i, i + D1_BATCH_CHUNK));
-    for (const r of results) rowsWritten += r.meta?.rows_written ?? 0;
+    for (const r of results) {
+      observeMeta?.(r.meta);
+      rowsWritten += r.meta?.rows_written ?? 0;
+    }
   }
   return rowsWritten;
 }
 
-export async function loadRecentVesselStates(db: D1Database, sinceTs: number): Promise<VesselState[]> {
-  const { results } = await db.prepare(`SELECT * FROM vessels WHERE last_ts >= ?1`).bind(sinceTs).all<any>();
+export async function loadRecentVesselStates(db: D1Database, sinceTs: number, observeMeta?: D1MetaObserver): Promise<VesselState[]> {
+  const result = await db.prepare(`SELECT * FROM vessels WHERE last_ts >= ?1`).bind(sinceTs).all<any>();
+  observeMeta?.(result.meta);
+  const { results } = result;
   return results.map((r) => {
     const s = newVesselState(r.mmsi, r.last_ts);
     s.name = r.name; s.callsign = r.callsign;
@@ -79,8 +85,10 @@ export async function loadRecentVesselStates(db: D1Database, sinceTs: number): P
   });
 }
 
-export async function loadOpenAssessments(db: D1Database): Promise<ThreatAssessment[]> {
-  const { results } = await db.prepare(`SELECT * FROM assessments WHERE status = 'open'`).all<any>();
+export async function loadOpenAssessments(db: D1Database, observeMeta?: D1MetaObserver): Promise<ThreatAssessment[]> {
+  const result = await db.prepare(`SELECT * FROM assessments WHERE status = 'open'`).all<any>();
+  observeMeta?.(result.meta);
+  const { results } = result;
   return results.map((r) => ({
     id: r.id, mmsi: r.mmsi, category: r.category, status: r.status,
     confidence: r.confidence, openedTs: r.opened_ts, updatedTs: r.updated_ts, closedTs: r.closed_ts,
@@ -93,7 +101,7 @@ export interface RetentionTier { minAgeMs: number; maxAgeMs: number; bucketMs: n
 
 // Tiered thinning (trajectories spec §1): within each age tier keep the earliest point per
 // (mmsi, time-bucket); everything older than the last tier is deleted outright.
-export async function thinPositions(db: D1Database, now: number, tiers: readonly RetentionTier[]): Promise<number> {
+export async function thinPositions(db: D1Database, now: number, tiers: readonly RetentionTier[], observeMeta?: D1MetaObserver): Promise<number> {
   if (!tiers.length) return 0;
   const stmts = tiers.map((t) => db.prepare(
     `DELETE FROM positions AS p
@@ -109,6 +117,9 @@ export async function thinPositions(db: D1Database, now: number, tiers: readonly
   stmts.push(db.prepare(`DELETE FROM positions WHERE ts < ?1`).bind(now - oldestMs));
   const results = await db.batch(stmts);
   let rowsWritten = 0;
-  for (const r of results) rowsWritten += r.meta?.rows_written ?? 0;
+  for (const r of results) {
+    observeMeta?.(r.meta);
+    rowsWritten += r.meta?.rows_written ?? 0;
+  }
   return rowsWritten;
 }

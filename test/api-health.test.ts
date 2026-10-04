@@ -1,4 +1,4 @@
-// test/api-health.test.ts — /api/health proxies the DO's side-effect-free status.
+// test/api-health.test.ts — /api/health proxies the DO's no-D1-query status.
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CONFIG } from "../src/config";
@@ -13,7 +13,12 @@ describe("/api/health", () => {
     expect(body.generatedAt).toBeGreaterThan(0);
     expect(body.connected).toBe(false);
     expect(body.vessels).toBe(2);
-    expect(body.writes).toMatchObject({ budget: CONFIG.d1DailyWriteBudget, optionalWritesPaused: false });
+    expect(body.writes).toMatchObject({
+      budget: CONFIG.d1DailyWriteBudget,
+      optionalWritesPaused: false,
+      rowsReadToday: expect.any(Number),
+      scope: "TrackerDO",
+    });
     expect(body.writes.usedToday).toBeGreaterThanOrEqual(0);
   });
 });

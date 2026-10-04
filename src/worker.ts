@@ -64,6 +64,7 @@ export default {
         await res.arrayBuffer();
         return json({ error: "tracker unavailable" }, 503);
       }
+      // `/status` carries the additive TrackerDO-scoped D1 usage fields; do not query D1 here.
       return json({ generatedAt: now, ...(await res.json<Record<string, unknown>>()) });
     }
 
