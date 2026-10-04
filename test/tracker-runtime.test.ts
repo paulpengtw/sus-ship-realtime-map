@@ -147,6 +147,65 @@ describe("TrackerDO restart-safe runtime state", () => {
     errors.mockRestore();
   });
 
+  it("logs collection sizes after startup hydration", async () => {
+    const now = Date.now();
+    await seedHydrationRows(now);
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await inDO(async (inst) => {
+      const state = (inst as any).ctx;
+      const fresh = new TrackerDO(state, env as Env);
+      await fresh.fetch(new Request("https://do/snapshot"));
+    });
+
+    const starts = logs.mock.calls.filter(([message]) => String(message).startsWith("tracker: instance-start"));
+    expect(starts).toHaveLength(1);
+    const payload = JSON.parse(String(starts[0][0]).slice("tracker: instance-start ".length));
+    expect(payload.vessels).toBe(1);
+    expect(payload.trackedVessels).toBe(0);
+    expect(payload.lastPersisted).toBe(0);
+    expect(payload.lastVesselWrite).toBe(1);
+    logs.mockRestore();
+  });
+
+  it("accounts for D1 results committed before a later flush chunk fails", async () => {
+    await inDO(async (inst) => {
+      inst.pending.positions = Array.from({ length: 101 }, (_, i) => ({
+        mmsi: 1, lon: 120, lat: 22, sog: 1, cog: 90, heading: null, ts: T0 + i,
+      }));
+      let batches = 0;
+      const partial = {
+        prepare: () => ({ bind: () => ({}) }),
+        batch: async (statements: unknown[]) => {
+          batches++;
+          if (batches > 1) throw new Error("second D1 chunk failed");
+          return statements.map(() => ({ meta: { rows_read: 2, rows_written: 1 } }));
+        },
+      } as unknown as D1Database;
+
+      await inst.flushPending(T0, partial);
+
+      expect(batches).toBe(2);
+      expect(inst.status(T0).writes.usedToday).toBe(100);
+      expect(inst.status(T0).writes.rowsReadToday).toBe(200);
+      expect(inst.pending.positions).toHaveLength(101);
+    });
+  });
+
+  it("forces a metadata checkpoint when status rolls the UTC day", async () => {
+    await inDO(async (inst) => {
+      const state = (inst as any).ctx;
+      await inst.fetch(new Request("https://do/status"));
+      const nextDay = Math.floor(Date.now() / D) * D + D;
+      (inst as any).lastRuntimePersistAt = nextDay - 1000;
+      await inst.statusAtForTests(nextDay);
+
+      const stored = await state.storage.get("tracker-runtime-v1") as any;
+      expect(stored.meterDay).toBe(new Date(nextDay).toISOString().slice(0, 10));
+      expect(stored.rowsReadDay).toBe(new Date(nextDay).toISOString().slice(0, 10));
+    });
+  });
+
   it("restores a spent write budget on a fresh instance and rolls it on a new day", async () => {
     const now = Date.now();
     await inDO(async (inst) => {

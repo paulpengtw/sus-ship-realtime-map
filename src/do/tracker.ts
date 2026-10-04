@@ -58,6 +58,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
   private rowsReadDay = "";
   private rowsRead = 0;
   private hydrationPromise: Promise<void> | null = null;
+  private pendingInstanceStart: { sincePreviousStartMs: number | null } | null = null;
 
   constructor(private ctx: DurableObjectState, private env: Env) {}
 
@@ -74,9 +75,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
       } catch {
         return new Response("tracker metadata unavailable", { status: 503 });
       }
-      const status = this.status(now);
-      try { await this.persistRuntimeMetadata(now); }
-      catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
+      const status = await this.statusResponse(now);
       return Response.json(status);
     }
     if (url.pathname === "/snapshot") {
@@ -118,6 +117,23 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     };
   }
 
+  /** Test seam for exercising status persistence at a chosen UTC timestamp. */
+  async statusAtForTests(now: number): Promise<ReturnType<TrackerDO["status"]>> {
+    await this.initializeRuntimeMetadata();
+    return this.statusResponse(now);
+  }
+
+  private async statusResponse(now: number): Promise<ReturnType<TrackerDO["status"]>> {
+    const meterDayBefore = this.meter.snapshot().day;
+    const rowsReadDayBefore = this.rowsReadDay;
+    const status = this.status(now);
+    if (this.hydrated) this.logInstanceStart();
+    const dayRolled = meterDayBefore !== status.writes.day || rowsReadDayBefore !== this.rowsReadDay;
+    try { await this.persistRuntimeMetadata(now, dayRolled); }
+    catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
+    return status;
+  }
+
   /** Test hook: forget all in-memory state and skip D1 hydration. */
   async resetForTests(): Promise<void> {
     await this.ctx.storage.delete(RUNTIME_METADATA_KEY);
@@ -139,6 +155,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.rowsReadDay = "";
     this.rowsRead = 0;
     this.hydrationPromise = null;
+    this.pendingInstanceStart = null;
   }
 
   /** Test hook: clear in-memory state while retaining Durable Object storage. */
@@ -161,6 +178,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     this.rowsReadDay = "";
     this.rowsRead = 0;
     this.hydrationPromise = null;
+    this.pendingInstanceStart = null;
   }
 
   private observeD1(meta: D1MetaLike | undefined, now: number): void {
@@ -180,6 +198,19 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
       rowsReadDay: this.rowsReadDay,
       rowsRead: this.rowsRead,
     };
+  }
+
+  private logInstanceStart(): void {
+    if (!this.pendingInstanceStart) return;
+    const { sincePreviousStartMs } = this.pendingInstanceStart;
+    console.log(`tracker: instance-start ${JSON.stringify({
+      sincePreviousStartMs,
+      vessels: this.tracker.states.size,
+      trackedVessels: this.trackedMmsi.size,
+      lastPersisted: this.lastPersisted.size,
+      lastVesselWrite: this.lastVesselWrite.size,
+    })}`);
+    this.pendingInstanceStart = null;
   }
 
   private async persistRuntimeMetadata(now: number, force = false): Promise<void> {
@@ -231,13 +262,9 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
       this.rowsReadDay = loaded.rowsReadDay === currentDay ? loaded.rowsReadDay : currentDay;
       this.rowsRead = loaded.rowsReadDay === currentDay && Number.isFinite(loaded.rowsRead) ? Math.max(0, Math.trunc(loaded.rowsRead)) : 0;
       this.runtimeMetadata.lastStartedAt = now;
-      console.log(`tracker: instance-start ${JSON.stringify({
+      this.pendingInstanceStart = {
         sincePreviousStartMs: loaded.lastStartedAt === null ? null : Math.max(0, now - loaded.lastStartedAt),
-        vessels: this.tracker.states.size,
-        trackedVessels: this.trackedMmsi.size,
-        lastPersisted: this.lastPersisted.size,
-        lastVesselWrite: this.lastVesselWrite.size,
-      })}`);
+      };
       this.runtimeInitialized = true;
       this.runtimeDirty = true;
       await this.persistRuntimeMetadata(now, true);
@@ -283,6 +310,7 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
         cs.ts = a.updatedTs;
       }
       this.hydrated = true;
+      this.logInstanceStart();
       try { await this.persistRuntimeMetadata(now); }
       catch (err) { console.error("tracker: runtime-metadata-persist-failed", err); }
     })();
@@ -457,16 +485,18 @@ export class TrackerDO implements DurableObject, Rpc.DurableObjectBranded {
     if (optional) batch.positions = q.positions;
     else if (q.positions.length) console.warn(`write budget spent (${this.meter.usedToday(now)} rows today); dropping ${q.positions.length} breadcrumbs`);
 
-    let rows: number;
     try {
-      rows = await flushWrites(db, batch, (meta) => this.observeD1(meta, now));
+      await flushWrites(db, batch, (meta) => {
+        this.observeD1(meta, now);
+        const rowsWritten = meta?.rows_written ?? 0;
+        if (Number.isFinite(rowsWritten) && rowsWritten > 0) this.meter.record(rowsWritten, now);
+      });
     } catch (err) {
       console.error("flush failed; retrying next tick:", err);
       q.positions = truncatePositions(q.positions, CONFIG.pendingPositionsCap);
       return;
     }
 
-    this.meter.record(rows, now);
     for (const s of batch.vessels.values()) this.lastVesselWrite.set(s.mmsi, { ts: now, fp: vesselFingerprint(s) });
     this.pending = newPendingQueue();
     const pausedAfter = !this.meter.optionalAllowed(now);
