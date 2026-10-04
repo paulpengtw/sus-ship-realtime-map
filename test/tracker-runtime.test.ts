@@ -95,6 +95,30 @@ describe("TrackerDO restart-safe runtime state", () => {
     expect(rows.results.map((r) => r.ts)).toEqual([T0 - 181 * D]);
   });
 
+  it("does not advance the thinning marker when D1 rejects, so the next instance retries", async () => {
+    await inDO(async (inst) => {
+      keepStreamOpen(inst);
+      const state = (inst as any).ctx;
+      const failingDb = new Proxy(env.DB, {
+        get(target, prop, receiver) {
+          if (prop === "batch") return async () => { throw new Error("thinning D1 failure"); };
+          return Reflect.get(target, prop, receiver);
+        },
+      }) as unknown as D1Database;
+      const broken = new TrackerDO(state, { ...env, DB: failingDb } as Env);
+      keepStreamOpen(broken);
+      await broken.alarmAtForTests(T0);
+
+      await insertOldPosition(T0 - 181 * D);
+      const healthy = new TrackerDO(state, env as Env);
+      keepStreamOpen(healthy);
+      await healthy.alarmAtForTests(T0 + H);
+    });
+
+    const rows = await env.DB.prepare("SELECT ts FROM positions").all<any>();
+    expect(rows.results).toHaveLength(0);
+  });
+
   it("retries hydration after one D1 load fails without retaining partial state", async () => {
     const now = Date.now();
     await seedHydrationRows(now);
