@@ -41,3 +41,15 @@ This file holds durable facts for future sessions.
 - Watch item: `usedToday` should read roughly 20k-40k near 23:59 UTC. The meter is in-memory, so a
   Durable Object restart resets it to 0 mid-day—a low reading is not by itself proof of low write
   volume.
+
+## 2026-10-04 — restart-safe thinning and usage observability
+
+- `positions` thinning uses correlated `(mmsi, ts)` primary-key existence checks; do not reintroduce
+  row-value `NOT IN` grouping or a secondary positions index without rerunning the rows-read test.
+- TrackerDO stores the successful thinning marker, UTC-day write meter, local D1 read meter, and
+  previous-start timestamp under the versioned `tracker-runtime-v1` storage key. Checkpoints are
+  coalesced at five minutes and forced at day roll, budget pause, thinning success, and startup.
+- `/api/health` exposes `writes.rowsReadToday` and `writes.scope = "TrackerDO"`; these are local
+  binding metadata totals, not account-wide D1 analytics. Workers Logs are enabled in `wrangler.jsonc`.
+- Production restart/anomaly investigation remains open in `docs/research/2026-10-04-d1-rows-read.md`;
+  do not cap TrackerDO collections until that evidence supports the #25 hypothesis.
