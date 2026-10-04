@@ -33,7 +33,9 @@ and numbers: `docs/superpowers/specs/2026-09-05-d1-free-tier-write-budget-design
   successful thinning run, and instance start. A D1 batch and its metadata checkpoint are not atomic,
   so a crash can lose only the uncheckpointed measurement window.
 - `wrangler.jsonc` enables persisted Workers Logs. Search for `tracker: instance-start` to correlate
-  Durable Object recreation with the collection sizes and the gap since the prior instance.
+  Durable Object recreation with the collection sizes and the gap since the prior instance. A
+  status-only or failed-first hydration may emit a fallback record (`hydrationComplete: false`)
+  before a later successful hydration emits the size-rich completion record.
 
 ### Deploying migration 0007
 

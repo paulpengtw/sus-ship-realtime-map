@@ -95,7 +95,9 @@ explicit `scope: "TrackerDO"` field.
 Hydration has two layers:
 
 1. `initializeRuntimeMetadata()` loads the single Durable Object record once, restores counters,
-   records the instance-start log, and prepares the maintenance timestamps.
+   stages the instance-start metadata, and prepares the maintenance timestamps; status-only and
+   failed-hydration paths emit a fallback record, while successful hydration emits the completion
+   record with loaded collection sizes.
 2. `hydrate()` coalesces concurrent callers through a stored promise. It loads recent vessel rows
    and open assessments into locals, then applies both collections only after both queries succeed.
    Only then does it set `hydrated = true`.
@@ -108,9 +110,12 @@ tick rather than operating on empty state.
 The test-only reset helper clears metadata and in-memory state for ordinary tests. A separate fresh-
 instance seam resets only in-memory state so tests can verify storage survives a restart.
 
-Workers Logs are enabled and persisted in `wrangler.jsonc`. The instance-start line uses the prefix
-`tracker: instance-start` and includes `sincePreviousStartMs`, vessel-state size, tracked-vessel
-size, and the reference-map sizes. These prefixes make debug cleanup a one-grep operation.
+Workers Logs are enabled and persisted in `wrangler.jsonc`. Startup records use the prefix
+`tracker: instance-start` and include `sincePreviousStartMs`, a `hydrationComplete` flag,
+vessel-state size, tracked-vessel size, and the reference-map sizes. A status-only request or a
+failed first hydration emits a fallback record while retaining the pending start metadata; a later
+successful hydration emits the size-rich completion record. These prefixes make debug cleanup a
+one-grep operation.
 
 ## 5. Thinning query (#19)
 
