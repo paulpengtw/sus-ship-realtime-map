@@ -50,4 +50,30 @@ describe("WriteMeter", () => {
     m.reset();
     expect(m.usedToday(NOON)).toBe(0);
   });
+
+  it("round-trips a same-day snapshot and restores the paused state", () => {
+    const original = new WriteMeter(100);
+    original.record(100, NOON);
+
+    const restored = new WriteMeter(100);
+    restored.restore(original.snapshot(), NOON + 1000);
+
+    expect(restored.status(NOON + 1000)).toEqual({
+      day: "2026-09-05",
+      usedToday: 100,
+      budget: 100,
+      optionalWritesPaused: true,
+    });
+  });
+
+  it("starts a fresh day when restoring a prior-day or invalid snapshot", () => {
+    const m = new WriteMeter(100);
+    m.restore({ day: "2026-09-04", used: 100 }, NOON);
+    expect(m.usedToday(NOON)).toBe(0);
+
+    m.restore({ day: "2026-09-05", used: -10 }, NOON);
+    expect(m.usedToday(NOON)).toBe(0);
+    m.restore(undefined, NOON);
+    expect(m.usedToday(NOON)).toBe(0);
+  });
 });

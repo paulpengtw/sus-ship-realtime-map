@@ -1,6 +1,6 @@
 // src/write-meter.ts — per-UTC-day rows_written accounting for the D1 free tier (spec 2026-09-05 §3).
-// In-memory only: a DO restart resets the counter to 0 (accepted — see spec §3 "Write meter").
 export interface WriteMeterStatus { day: string; usedToday: number; budget: number; optionalWritesPaused: boolean }
+export interface WriteMeterSnapshot { day: string; used: number }
 
 export function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
@@ -35,6 +35,17 @@ export class WriteMeter {
   status(now: number): WriteMeterStatus {
     this.roll(now);
     return { day: this.day, usedToday: this.used, budget: this.budget, optionalWritesPaused: !this.optionalAllowed(now) };
+  }
+
+  snapshot(): WriteMeterSnapshot {
+    return { day: this.day, used: this.used };
+  }
+
+  restore(snapshot: WriteMeterSnapshot | null | undefined, now: number): void {
+    this.day = utcDay(now);
+    this.used = 0;
+    if (!snapshot || snapshot.day !== this.day || !Number.isFinite(snapshot.used) || snapshot.used < 0) return;
+    this.used = Math.trunc(snapshot.used);
   }
 
   /** Forgets the current day and count; TrackerDO's test reset uses this. */
