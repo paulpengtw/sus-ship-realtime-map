@@ -2,6 +2,8 @@
 
 `README.md` says what the app is and how it is deployed. `MEMORY.md` holds the lasting facts about D1, the write budget and the deployments. Read both before you change `src/` or `migrations/`. This file holds the rules for CI and releases.
 
+Every folder with files that people or agents edit has its own `AGENTS.md`, and a `CLAUDE.md` that only imports it. `web/public/` has none, because all of it goes to the live site: its rules are in `web/AGENTS.md`.
+
 ## Branches and releases
 
 - Work goes to a branch, and from there by pull request into `staging`. `main` gets its work only from a release: a pull request from `staging` into `main`.
@@ -10,6 +12,11 @@
 - Add no test to `deploy.yml`, and no GitHub Actions workflow for the CI.
 
 ## CI
+
+The owner's rules, word for word:
+
+- 2026-12-13: "CI 不要全部重新跑，很蠢; 都要有 staging, let's make the full-project-run CI limited to main branch only"
+- 2026-12-14: "the full CI only preserve to go to main, all the other CI will only limit to Tiered CI and incremental path-based CI, think about fast CI, medium CI; full CI only for push to main"
 
 `scripts/ci.sh` is the one entry (`--help` has the usage). Turn the pre-push hook on once per clone:
 
