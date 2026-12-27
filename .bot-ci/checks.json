@@ -1,0 +1,22 @@
+{
+  "comment": "Read by scripts/ci_engine.py. Each check: tier = the lowest tier that runs it; run = its bash command; inputs = the files (globs, '*' crosses '/') or input_groups whose content can change its result. setup = the time limit of scripts/ci-setup.sh. base = the ref that medium compares with. generated = globs of ignored paths that no check reads. .env* and .dev.vars are left out on purpose: --report refuses beside such a file. repo = the GitHub repo that --report posts to. keep_env = the caller's variables that a check inherits beside the engine's own short list: none, so no deploy token reaches a check. Keep inputs too wide rather than too narrow.",
+  "repo": "paulpengtw/sus-ship-realtime-map",
+  "input_groups": {
+    "app": ["src/*", "test/*", "web/*", "data/*", "migrations/*", "scripts/materialize/*", "*.ts", "*.json", "*.jsonc"]
+  },
+  "base": "origin/staging",
+  "generated": ["node_modules", "web/dist", ".wrangler", ".wrangler/*", "__pycache__", "*/__pycache__"],
+  "keep_env": [],
+  "setup": {"timeout_seconds": 300},
+  "tier_env": {"fast": {}, "medium": {}, "full": {}},
+  "server": {},
+  "env": {},
+  "checks": {
+    "secrets": {"tier": "fast", "run": "bash scripts/ci-secrets.sh", "inputs": ["*"]},
+    "typecheck": {"tier": "fast", "run": "node_modules/.bin/tsc --noEmit", "inputs": ["app"]},
+    "typecheck-web": {"tier": "fast", "run": "node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ES2022 --moduleResolution bundler --lib ES2022,DOM,DOM.Iterable --types vite/client,geojson --resolveJsonModule --isolatedModules --skipLibCheck web/src/*.ts", "inputs": ["app"]},
+    "unit": {"tier": "fast", "run": "mkdir -p web/dist \"$CI_TMP/node_modules\" && cp scripts/ci_vitest.mjs \"$CI_TMP/node_modules/\" && grep -E '\\.(test|spec)\\.[cm]?[jt]sx?$' \"$CI_FILE_LIST\" | xargs -d '\\n' -n 16 node \"$CI_TMP/node_modules/ci_vitest.mjs\" . 100", "inputs": ["app", "scripts/ci_vitest.mjs"]},
+    "build": {"tier": "fast", "run": "node_modules/.bin/vite build web --outDir \"$CI_TMP/web\" --emptyOutDir", "inputs": ["app"]},
+    "worker": {"tier": "fast", "run": "mkdir -p web/dist && WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true node_modules/.bin/wrangler deploy --dry-run --outdir \"$CI_TMP/worker\"", "inputs": ["app"]}
+  }
+}

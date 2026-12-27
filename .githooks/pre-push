@@ -1,0 +1,128 @@
+#!/bin/bash -p
+# .githooks/pre-push: every push is scanned for secrets, and then asks the CI queue for the fast job of the pushed commit; a fail stops the push.
+# The scan comes first and on every system, because the queue may send the commit to Colab. It reads every commit of the push: a secret that a
+# later commit took out would still go out, and the fast job sees only the final files.
+# Each ref is judged by itself, and one refused ref stops the whole push:
+#   main       takes no push: it gets its work from a release, a pull request from staging into main on GitHub. Two exceptions, both with a
+#              green fast job: the first push into an empty repo, and a repo that has the setting .bot-ci/main-push, see main_takes_a_push;
+#              the setting asks for a green full run of that commit on GitHub too (status local-ci/run-all)
+#   staging    also needs a green medium run of it (local-ci/medium), except for a docs-only change; a new staging is compared with main
+#   elsewhere  where fast can't run (not Linux x86_64, and no CI queue) only a feature branch goes through, after the
+#              secret scan, with a note of the check that is still owed; main, staging, tags and all else are refused there
+# Turn it on once per clone: git config core.hooksPath .githooks     Never push with --no-verify.
+# -p: bash takes no function and no startup file from the environment. macOS has bash 3.2, so use nothing newer.
+set -euo pipefail
+export GIT_TERMINAL_PROMPT=0   # git's question for a password shows the URL with the user name, and that can be a token
+export GIT_NO_REPLACE_OBJECTS=1   # what is pushed is judged, not what `git replace` shows here in its place
+top="$(git rev-parse --show-toplevel)"
+head="$(git rev-parse HEAD)"
+# Specific to this repo: awk prints the changed paths that keep a change from being docs-only. The root AGENTS.md has the same filter.
+not_docs='/^(src|web|test|scripts|data|migrations)\// || !/\.md$/'
+
+# Fixed paths, so no variable can fake the system. setarch changes what uname -m says, but not the kernel's own file.
+read -r machine 2>/dev/null </proc/sys/kernel/arch || machine="$(/usr/bin/uname -m)"
+system="$(/usr/bin/uname -s) $machine"
+can_run=1
+[ "$system" = "Linux x86_64" ] || [ -x /workspace/.bot-ci/bin/colab-ci ] || can_run=""
+
+is_green() {   # $1: the status's name, $2: the URL that git pushes to
+  local slug state
+  slug="$(printf '%s\n' "$2" | sed -nE 's#^(https://([^/@]*@)?|ssh://git@|git@)github\.com[/:]([^/]+/[^/]+)$#\3#p')"
+  state="$(gh api --hostname github.com "repos/${slug%.git}/commits/$head/status?per_page=100" \
+    --jq '.statuses[] | select(.context == "'"$1"'") | .state' 2>/dev/null </dev/null)" || return 1
+  [ "$state" = success ]
+}
+is_docs_only() {   # $1: the commit that staging is at there, or zeros when there is none yet, $2: the URL
+  local base=$1 other
+  if [[ $base =~ ^0+$ ]]; then base="$(git ls-remote "$2" refs/heads/main 2>/dev/null </dev/null | cut -f1)" || return 1; fi   # an error can show it too
+  [ -n "$base" ] || return 1
+  # -z: without it git puts a name with a quote or a letter beyond ASCII in quotes. In a name with a line break each part has to be docs.
+  other="$(git diff-tree -r -z --no-renames --name-only "$base" "$head" 2>/dev/null | LC_ALL=C tr '\000' '\n' | LC_ALL=C awk "$not_docs"' { print "-" $0 }')" || return 1
+  [ -z "$other" ]
+}
+# The setting of a repo without staging, or whose own script pushes to main: the file .bot-ci/main-push with this one line and no other:
+#   run-all: WHY THIS REPO NEEDS IT
+# It counts only when it stands in the commit that main is at on the other side and in the pushed one: so no branch can loosen the rule for
+# itself, the setting has to come in through a pull request into main. Missing, broken or unknown means that main takes no push.
+main_takes_a_push() {   # $1: the commit that main is at there, or zeros when there is none yet, $2: the URL; sets why, or first
+  local at text all form='^run-all: [^[:space:][:cntrl:]][^[:cntrl:]]{9,}$'
+  why="" first=""
+  if [[ $1 =~ ^0+$ ]]; then
+    if ! all="$(git ls-remote "$2" 2>/dev/null </dev/null)"; then why="git could not ask the other side whether it is empty"
+    elif [ -n "$all" ]; then why="there is no main yet, but other branches or tags: make main on GitHub"
+    else first=1; fi
+  else
+    for at in "$head" "$1"; do
+      text="$(git cat-file blob "$at:.bot-ci/main-push" 2>/dev/null </dev/null)" || {
+        [ "$at" = "$head" ] || why="this commit has the setting .bot-ci/main-push, but main there has it not, or is not fetched here"; return 1; }
+      [[ $text =~ $form ]] || { why="the setting .bot-ci/main-push is not the one line it has to be"; return 1; }
+    done
+  fi
+  [ -z "$why" ]
+}
+
+ask="" owed="" sent="" refused="" advise="" release="" why="" first=""
+pushed=()   # for the scan: LOCAL_SHA:REMOTE_SHA of each ref that is not deleted
+refuse() { echo "pre-push: refused: $1" >&2; refused=1; }
+form='^[0-9a-f]{40,64} [0-9a-f]{40,64}$'
+# Each line is `SOURCE LOCAL_SHA REMOTE_REF REMOTE_SHA`. The source is what was typed, such as HEAD^{/Set 0 as default}, and can hold blanks,
+# even a line break; the other three can't. So they are read from the end, and a line that is not of this form stops the push.
+while IFS= read -r line || [ -n "$line" ]; do
+  remote_sha="${line##* }"; line="${line% *}"
+  remote_ref="${line##* }"; line="${line% *}"
+  local_sha="${line##* }"
+  if ! [[ "$local_sha $remote_sha" =~ $form ]] || [ "$remote_ref" = "${remote_ref#refs/}" ]; then
+    refuse "the hook cannot read what git says about this push; check the commit out and push HEAD"
+    continue
+  fi
+  if [[ $local_sha =~ ^0+$ ]]; then   # deleting a feature branch or a tag needs no CI
+    case "$remote_ref" in refs/heads/main | refs/heads/staging) refuse "a push must not delete ${remote_ref#refs/heads/}" ;; esac
+    continue
+  fi
+  pushed+=("$local_sha:$remote_sha") sent="$sent ${remote_ref#refs/heads/}"
+  if [ "$remote_ref" = refs/heads/main ] && ! main_takes_a_push "$remote_sha" "$2"; then
+    refuse "main takes no push, whatever is green: its work comes from a release, a pull request from staging into main${why:+ ($why)}"; advise=1 release=1
+  elif [ "$(git rev-parse "$local_sha^{commit}")" != "$head" ]; then
+    refuse "$remote_ref is not the commit checked out here; check it out, then push it"
+  elif [ -n "$can_run" ]; then
+    ask=1
+    case "$remote_ref" in refs/heads/*) export CI_BRANCH="${remote_ref#refs/heads/}" ;; esac
+    [ "$remote_ref" != refs/heads/main ] || [ -n "$first" ] || is_green local-ci/run-all "$2" || {
+      refuse "main takes only a commit with a green local-ci/run-all on GitHub, and $head has none that gh can see"; advise=1 release=1; }
+    [ "$remote_ref" != refs/heads/staging ] || is_green local-ci/medium "$2" || is_docs_only "$remote_sha" "$2" || {
+      refuse "staging takes only a commit with a green local-ci/medium on GitHub, or a docs-only change, and $head is neither"; advise=1; }
+  else
+    case "$remote_ref" in
+      refs/heads/main | refs/heads/staging) refuse "$remote_ref takes no push from this machine: the fast tier can't run on $system"; advise=1 ;;
+      refs/heads/*) owed="$owed ${remote_ref#refs/heads/}" ;;
+      *) refuse "$remote_ref is no feature branch, and the fast tier can't run on $system" ;;
+    esac
+  fi
+done
+if [ -n "$advise" ]; then   # $1 is a URL on a push by URL, and a remote's name can be a token too: neither is shown.
+  name=REMOTE
+  [ "$1" != origin ] || name=origin
+  # Of two push addresses of one remote, git may have pushed to the first: the hook knows only its own.
+  echo "pre-push: nothing goes to this address, and your commits are still here. Push them to a branch:" >&2
+  echo "pre-push:   git push $name HEAD:refs/heads/NAME" >&2
+  echo "pre-push: then open a pull request into staging on GitHub. See the CI rules in the root AGENTS.md or CLAUDE.md." >&2
+  if [ -n "$release" ]; then
+    echo "pre-push: only a release goes into main: for one, first run the full tier on staging's head, on a machine with the CI queue: bash scripts/ci.sh --ask --full --report" >&2
+    echo "pre-push: when it is green: gh pr create --base main --head staging, and merge that pull request on GitHub" >&2
+  fi
+fi
+[ -z "$refused" ] || exit 1
+[ -n "$sent" ] || exit 0   # only deletions
+/bin/bash -p "$top/scripts/ci-push-secrets.sh" "$head" "$2" "$system" "${pushed[@]}" </dev/null ||
+  { refuse "without a clean secret scan nothing goes from here to$sent"; exit 1; }
+if [ -n "$owed" ]; then
+  echo "pre-push: the fast tier can't run on $system, so only the secret scan ran and no status was posted." >&2
+  echo "pre-push: still owed for$owed at $head: local-ci/fast. On Linux x86_64, with that commit checked out:" >&2
+  echo "pre-push:   bash scripts/ci.sh --ask --fast --report" >&2
+fi
+[ -n "$ask" ] || exit 0
+# Git exports GIT_DIR and friends to hooks; the checks must not inherit them.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+export GIT_NO_REPLACE_OBJECTS=1
+exec /bin/bash -p "$top/scripts/ci.sh" --ask --fast </dev/null
