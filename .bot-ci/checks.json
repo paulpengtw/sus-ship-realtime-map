@@ -15,7 +15,7 @@
     "secrets": {"tier": "fast", "run": "bash scripts/ci-secrets.sh", "inputs": ["*"]},
     "typecheck": {"tier": "fast", "run": "node_modules/.bin/tsc --noEmit", "inputs": ["app"]},
     "typecheck-web": {"tier": "fast", "run": "node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ES2022 --moduleResolution bundler --lib ES2022,DOM,DOM.Iterable --types vite/client,geojson --resolveJsonModule --isolatedModules --skipLibCheck web/src/*.ts", "inputs": ["app"]},
-    "unit": {"tier": "fast", "run": "mkdir -p web/dist \"$CI_TMP/node_modules\" && cp scripts/ci_vitest.mjs \"$CI_TMP/node_modules/\" && node \"$CI_TMP/node_modules/ci_vitest.mjs\" . 360", "inputs": ["app", "scripts/ci_vitest.mjs"]},
+    "unit": {"tier": "fast", "run": "mkdir -p web/dist \"$CI_TMP/node_modules\" && cp scripts/ci_vitest.mjs \"$CI_TMP/node_modules/\" && grep -E '\\.(test|spec)\\.[cm]?[jt]sx?$' \"$CI_FILE_LIST\" | xargs -d '\\n' -n 16 node \"$CI_TMP/node_modules/ci_vitest.mjs\" . 100", "inputs": ["app", "scripts/ci_vitest.mjs"]},
     "build": {"tier": "fast", "run": "node_modules/.bin/vite build web --outDir \"$CI_TMP/web\" --emptyOutDir", "inputs": ["app"]},
     "worker": {"tier": "fast", "run": "mkdir -p web/dist && WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true node_modules/.bin/wrangler deploy --dry-run --outdir \"$CI_TMP/worker\"", "inputs": ["app"]}
   }

@@ -24,7 +24,8 @@ fetch() {
   local url=$1 sum=$2 dir=$3 tmp; shift 3
   [ -d "$dir" ] && return 0
   tmp="$(mktemp -d "$CI_CACHE/tmp.XXXXXX")"
-  curl -fsSL --retry 3 --max-time 180 "$url" -o "$tmp/archive"
+  curl -fsSL --retry 3 --max-time 180 "$url" -o "$tmp/archive" 2>/dev/null ||   # its error can show the login of a proxy
+    { echo "ci-setup: curl ended with $?: $url" >&2; exit 1; }
   echo "$sum  $tmp/archive" | sha256sum -c --quiet -
   mkdir "$tmp/out"; tar -xf "$tmp/archive" -C "$tmp/out" "$@"
   mv -T "$tmp/out" "$dir" 2>/dev/null || [ -d "$dir" ]   # another run may have put it there first

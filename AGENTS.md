@@ -45,7 +45,8 @@ Not covered: the live Worker, the production D1 and its pending migrations, the 
 
 - `.bot-ci/checks.json`: what each check runs and its input files. `.bot-ci/contract.json`: the time limits. The names in the two must match. `.bot-ci/e2e-map.json` is empty.
 - When a check starts to read a file that its `inputs` do not match, such as an `.npmrc`, add it there. Otherwise a change to that file is skipped as unchanged.
-- A time limit is at least 1.5 times the median measured time, and at least 60 seconds. `unit` has a second limit in its command, 90 seconds lower, so that the wrapper can still say what failed.
+- A time limit is at least 1.5 times the median measured time, and at least 60 seconds. `unit` has a second limit in its command, 100 seconds for each group of test files, so that the wrapper can still say what failed.
+- `unit` runs the test files in groups of 16, one group after another. The Workers pool starts one process per file, all at once, and has no setting for fewer. All files together take about 4 GB, a group about 1.4 GB, in the same time. A plain `npm test` still takes the 4 GB.
 - `unit` starts `scripts/ci_vitest.mjs` from a copy in a temporary `node_modules/` folder. The Workers pool makes Vite rewrite `process.env` to `{}` in a file it loads from the repo, and the wrapper is also a Vitest reporter that reads `process.env`. Vite leaves a file under `node_modules/` alone.
 - `unit` and `worker` make an empty `web/dist/` when there is none: `wrangler.jsonc` names that folder. For a plain `npm test` in a new clone, run `npm run build:web` first.
 - A failed test file runs once more, alone. A test that passes there is green and named as flaky.
